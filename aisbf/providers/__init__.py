@@ -44,6 +44,7 @@ from .codex import CodexProviderHandler
 from .coderai import CoderAIProviderHandler
 from .qwen import QwenProviderHandler
 from .runpod import RunpodProviderHandler
+from .shodan import ShodanProviderHandler
 from .preconfigured_openai import (
     # Major inference API providers
     GroqProviderHandler,
@@ -143,6 +144,7 @@ PROVIDER_HANDLERS = {
     'coderai': CoderAIProviderHandler,
     'qwen': QwenProviderHandler,
     'runpod': RunpodProviderHandler,
+    'shodan': ShodanProviderHandler,
 
     # --- pre-configured OpenAI-compatible providers ---
     'groq': GroqProviderHandler,

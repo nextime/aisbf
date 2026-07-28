@@ -43,3 +43,6 @@ mnemonic>=0.20
 bitcoinlib>=0.6.14
 web3>=6.0.0
 eth-account>=0.9.0
+
+# Required by the "shodan" last-resort provider discovery/failover engine
+aiohttp>=3.14
