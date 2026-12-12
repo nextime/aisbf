@@ -49,7 +49,7 @@ class build_py(_build_py):
     """
 
     _SHARE_FILES = ['main.py', 'requirements.txt', 'aisbf.sh', 'DOCUMENTATION.md', 'README.md', 'LICENSE.txt', 'AI.PROMPT']
-    _SHARE_DIRS  = ['templates', 'static', 'config', 'aisbf', 'docs']
+    _SHARE_DIRS  = ['templates', 'static', 'config', 'aisbf', 'aisbf_bridge', 'docs']
 
     def run(self):
         self._populate_share()
@@ -161,6 +161,7 @@ setup(
         ]),
         ('share/aisbf/docs', [
             'docs/coderai-integration.md',
+            'docs/cli-bridge.md',
         ]),
         # Install aisbf package to share directory for venv installation
         # Main aisbf module files
@@ -189,6 +190,16 @@ setup(
             'aisbf/aisbf.sh',
         ]),
         # aisbf.providers subpackage
+        # Shared with the server: the claude/codex CLI runners and the MCP shim live here.
+        ('share/aisbf/aisbf_bridge', [
+            'aisbf_bridge/__init__.py',
+            'aisbf_bridge/__main__.py',
+            'aisbf_bridge/backends.py',
+            'aisbf_bridge/claude_mcp_shim.py',
+            'aisbf_bridge/claude_runner.py',
+            'aisbf_bridge/client.py',
+            'aisbf_bridge/codex_runner.py',
+        ]),
         ('share/aisbf/aisbf/providers', [
             'aisbf/providers/__init__.py',
             'aisbf/providers/base.py',
@@ -416,6 +427,8 @@ setup(
     entry_points={
         "console_scripts": [
             "aisbf=cli:main",
+            # Local CLI bridge (claude subscription -> AISBF provider); stdlib + websockets only.
+            "aisbf-bridge=aisbf_bridge.__main__:main",
         ],
     },
     cmdclass={

@@ -168,6 +168,20 @@ def _provider_in_availability_cooldown(handler) -> bool:
     return bool((failure_until and failure_until > now) or (usage_until and usage_until > now))
 
 
+def _partition_last_resort(models):
+    """Split rotation model entries into (normal, last_resort) by the
+    ``_last_resort`` tag set during the provider scan.
+
+    Last-resort entries (any provider marked ``last_resort: true`` in the
+    rotation, e.g. the discovery-backed 'shodan' provider) are held aside and
+    engaged only when every normal provider is unavailable or has failed —
+    preserving each list's original order.
+    """
+    normal = [m for m in models if not m.get('_last_resort')]
+    last_resort = [m for m in models if m.get('_last_resort')]
+    return normal, last_resort
+
+
 # Per-provider client rate limiting — a global sliding window (all clients
 # combined) that bounds how many requests are forwarded to a given provider,
 # protecting the upstream from hammering (e.g. a client exhausting a per-IP
@@ -3374,6 +3388,14 @@ class RotationHandler:
             logger.info(f"")
             logger.info(f"--- Processing provider: {provider_id} ---")
 
+            # A "last_resort" entry (any provider type, e.g. the discovery-backed
+            # 'shodan' provider) is held aside and engaged only when every normal
+            # provider in this rotation is unavailable or has failed. Its models
+            # are tagged here and partitioned out of the normal pool after the scan.
+            is_last_resort = bool(provider.get('last_resort'))
+            if is_last_resort:
+                logger.info(f"  [LAST RESORT] {provider_id} will be used only if all normal providers are unavailable")
+
             # Meta-provider: this entry forwards to another rotation/autoselect.
             # Each model 'name' is the id of the target rotation/autoselect.
             delegate_kind = self._delegation_kind(provider_id)
@@ -3405,6 +3427,7 @@ class RotationHandler:
                         'api_key': None,
                         '_delegate_kind': delegate_kind,
                         '_delegate_target': tname,
+                        '_last_resort': is_last_resort,
                     })
                     total_models_considered += 1
                     logger.info(f"  [DELEGATION] -> {delegate_kind} '{tname}' (weight {target_weight})")
@@ -3521,6 +3544,7 @@ class RotationHandler:
                 model_with_provider = model.copy()
                 model_with_provider['provider_id'] = provider_id
                 model_with_provider['api_key'] = api_key
+                model_with_provider['_last_resort'] = is_last_resort
                 available_models.append(model_with_provider)
 
         logger.info(f"")
@@ -3530,6 +3554,14 @@ class RotationHandler:
         if skipped_providers:
             logger.info(f"Skipped providers: {', '.join(skipped_providers)}")
         logger.info(f"Total models considered: {total_models_considered}")
+
+        # Partition last-resort models out of the normal pool. They are engaged
+        # only when the normal pool is empty (all providers unavailable) or has
+        # been fully exhausted during the retry loop below.
+        available_models, last_resort_models = _partition_last_resort(available_models)
+        last_resort_engaged = False
+        if last_resort_models:
+            logger.info(f"Last-resort models held aside: {len(last_resort_models)} (normal pool: {len(available_models)})")
         logger.info(f"Total models available: {len(available_models)}")
         
         # Apply NSFW/Privacy content classification filtering
@@ -3616,6 +3648,15 @@ class RotationHandler:
             if rotation_privacy:
                 logger.info(f"Rotation allows Privacy content - keeping models that support it")
         
+        if not available_models and last_resort_models:
+            logger.warning(
+                f"All normal providers in rotation '{rotation_id}' are unavailable; "
+                f"engaging {len(last_resort_models)} last-resort model(s)"
+            )
+            available_models = last_resort_models
+            last_resort_models = []
+            last_resort_engaged = True
+
         if not available_models:
             logger.error("No models available in rotation (all providers may be rate limited)")
             logger.error("All providers in this rotation are currently deactivated")
@@ -3778,7 +3819,21 @@ class RotationHandler:
             
             # Select a model that hasn't been tried yet, or retry a failed model with rate limiting
             remaining_models = [m for m in available_models if m not in tried_models]
-            
+
+            if not remaining_models:
+                # Normal pool exhausted — bring in the last-resort models now (once)
+                # so failover reaches them even when normal providers were initially
+                # available but all failed at request time.
+                if last_resort_models and not last_resort_engaged:
+                    logger.warning(
+                        f"All normal providers in rotation '{rotation_id}' have failed; "
+                        f"engaging {len(last_resort_models)} last-resort model(s)"
+                    )
+                    available_models = available_models + last_resort_models
+                    last_resort_models = []
+                    last_resort_engaged = True
+                    remaining_models = [m for m in available_models if m not in tried_models]
+
             if not remaining_models:
                 logger.error(f"No more models available to try")
                 logger.error(f"All {len(available_models)} models have been attempted")
@@ -4670,7 +4725,8 @@ class RotationHandler:
         # can, but don't require it (the snapshot lookup may be unavailable).
         try:
             ptype = (self._get_provider_type(provider_id) or '').lower()
-            if ptype and ptype != 'coderai':
+            # coderai, or claude in bridge mode (aisbf-bridge over the same broker)
+            if ptype and ptype not in ('coderai', 'claude'):
                 return False
         except Exception:
             pass
@@ -4746,7 +4802,10 @@ class RotationHandler:
         # Check if this is a Google or Kilo provider based on configuration
         is_google_provider = provider_type == 'google'
         is_kilo_provider = provider_type in ('kilo', 'kilocode')
-        is_coderai_provider = provider_type == 'coderai'
+        # shodan relays raw OpenAI-compatible SSE bytes from a discovered upstream,
+        # exactly like the coderai/kilo pass-through path, so it shares that branch.
+        # A claude provider in bridge mode also relays raw SSE bytes from the broker.
+        is_coderai_provider = provider_type in ('coderai', 'shodan') or getattr(handler, 'is_broker_bridge', False)
         logger.info(f"Creating streaming response for provider type: {provider_type}, is_google: {is_google_provider}, is_kilo: {is_kilo_provider}, is_coderai: {is_coderai_provider}")
         
         # Generate system_fingerprint for this request

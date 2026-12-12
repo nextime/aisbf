@@ -42,8 +42,10 @@ from .kilo import KiloProviderHandler
 from .ollama import OllamaProviderHandler
 from .codex import CodexProviderHandler
 from .coderai import CoderAIProviderHandler
+from .local_bridge import LocalBridgeProviderHandler
 from .qwen import QwenProviderHandler
 from .runpod import RunpodProviderHandler
+from .shodan import ShodanProviderHandler
 from .preconfigured_openai import (
     # Major inference API providers
     GroqProviderHandler,
@@ -143,6 +145,7 @@ PROVIDER_HANDLERS = {
     'coderai': CoderAIProviderHandler,
     'qwen': QwenProviderHandler,
     'runpod': RunpodProviderHandler,
+    'shodan': ShodanProviderHandler,
 
     # --- pre-configured OpenAI-compatible providers ---
     'groq': GroqProviderHandler,
@@ -227,6 +230,15 @@ PROVIDER_HANDLERS = {
 }
 
 
+def resolve_handler_class(provider_type, provider_config=None):
+    """Handler class for a provider: by type, except that a claude provider in
+    bridge mode is served over the broker by LocalBridgeProviderHandler."""
+    from aisbf.broker_types import is_cli_bridge
+    if is_cli_bridge(provider_config):
+        return LocalBridgeProviderHandler
+    return PROVIDER_HANDLERS.get(provider_type)
+
+
 def get_provider_handler(provider_id: str, api_key: Optional[str] = None, user_id: Optional[int] = None) -> BaseProviderHandler:
     import logging
     logger = logging.getLogger(__name__)
@@ -270,7 +282,7 @@ def get_provider_handler(provider_id: str, api_key: Optional[str] = None, user_i
     
     logger.info(f"Provider type: {provider_type}")
     
-    handler_class = PROVIDER_HANDLERS.get(provider_type)
+    handler_class = resolve_handler_class(provider_type, provider_config)
     logger.info(f"Handler class: {handler_class.__name__ if handler_class else 'None'}")
     logger.info(f"Available handler types: {list(PROVIDER_HANDLERS.keys())}")
     

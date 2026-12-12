@@ -79,6 +79,8 @@ def _extract_register_metadata(
         "username": username,
         "scope_name": scope_name,
         "proxy_scheme": proxy_scheme,
+        # aisbf-bridge clients describe themselves (backend, CLI version, host).
+        "bridge": payload.get("bridge") or None,
     }
 
 

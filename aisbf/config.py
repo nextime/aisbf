@@ -125,6 +125,7 @@ class ProviderConfig(BaseModel):
     qwen_config: Optional[Dict] = None  # Optional Qwen-specific configuration - DEPRECATED
     coderai_config: Optional[Dict] = None  # Optional CoderAI-specific configuration
     runpod_config: Optional[Dict] = None  # Optional RunPod-specific configuration
+    shodan_config: Optional[Dict] = None  # Optional "shodan" last-resort discovery configuration
     # Default settings for models in this provider
     default_rate_limit: Optional[float] = None
     default_max_request_tokens: Optional[int] = None
