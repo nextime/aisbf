@@ -109,3 +109,24 @@ sign-up.
   good copy is served. Admins can force a refresh with `GET /dashboard/api/free-catalog?refresh=true`.
 - Sources can be overridden with `AISBF_FREE_CATALOG_SOURCES="free-llm=<url>,free-llm=<mirror>"`.
   To add another list format, add a normalizer to `NORMALIZERS` in `aisbf/free_catalog.py`.
+
+## freebuff — evaluated, not integrated (door left open)
+
+freebuff was considered as a provider and deliberately left out for now. Its
+free models are funded by ads shown in the interactive CLI, and the official
+`@codebuff/sdk` does not expose those ad-funded models — only paid ones. The
+only way to reach the free models programmatically would be to impersonate the
+signed CLI client and skip its session-admission and ad surface, which defeats
+the mechanism that makes those models free. AISBF does not do that.
+
+The door stays open for a legitimate path. freebuff becomes a candidate again
+if any of these hold:
+
+- `@codebuff/sdk` (or a documented HTTP API) starts exposing the free, ad-funded
+  models to headless clients — then add a normal provider handler against it.
+- freebuff ships an API key / OAuth flow we are licensed to use.
+- You obtain written permission from freebuff to access the free tier
+  programmatically.
+
+Any of these would be an ordinary provider integration (like the catalog
+entries in `aisbf/free_catalog.py`), not a client-impersonation bridge.
