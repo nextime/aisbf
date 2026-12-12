@@ -1927,7 +1927,8 @@ async def dashboard_provider_auth_check(request: Request, provider_name: str):
         else:
             provider_type = provider_config.type
 
-        if provider_type == 'claude':
+        from aisbf.broker_types import is_cli_bridge, is_broker_provider
+        if provider_type == 'claude' and not is_cli_bridge(provider_config):
             from aisbf.auth.claude import ClaudeAuth
             # Handle dict vs object
             if isinstance(provider_config, dict):
@@ -2087,7 +2088,7 @@ async def dashboard_provider_auth_check(request: Request, provider_name: str):
                     result["expires_at"] = expiry_date / 1000
             return JSONResponse(result)
 
-        elif provider_type == 'codex':
+        elif provider_type == 'codex' and not is_cli_bridge(provider_config):
             from aisbf.auth.codex import CodexOAuth2
             # Handle dict vs object
             if isinstance(provider_config, dict):
@@ -2143,10 +2144,11 @@ async def dashboard_provider_auth_check(request: Request, provider_name: str):
                     result["expires_at"] = expires
             return JSONResponse(result)
 
-        elif provider_type == 'coderai':
-            from aisbf.providers.coderai import CoderAIProviderHandler
+        elif is_broker_provider(provider_config):
+            # coderai, or claude in bridge mode: "authenticated" means the broker answers.
+            from aisbf.providers import resolve_handler_class
 
-            handler = CoderAIProviderHandler(provider_name, provider_config=provider_config, user_id=current_user_id)
+            handler = resolve_handler_class(provider_type, provider_config)(provider_name, provider_config=provider_config, user_id=current_user_id)
             result = {"authenticated": True, "transport": handler._transport}
             try:
                 capabilities = await handler.discover_capabilities()

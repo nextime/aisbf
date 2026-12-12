@@ -25,8 +25,11 @@ import base64
 import json
 import logging
 import os
+import shutil
+import tempfile
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Union, AsyncIterator, Tuple
 
@@ -45,11 +48,14 @@ from .base import (
     apply_temperature_param,
 )
 from ..auth.codex import CodexOAuth2
+# codex exec transport, shared with the aisbf-bridge client (stdlib-only).
+from aisbf_bridge.codex_runner import CodexCliRunner
+from aisbf_bridge.backends import _openai_tools_to_anthropic
 
 logger = logging.getLogger(__name__)
 
 
-class CodexProviderHandler(BaseProviderHandler):
+class CodexProviderHandler(BaseProviderHandler, CodexCliRunner):
     """
     Codex provider handler with dual-mode support.
     
@@ -80,6 +86,8 @@ class CodexProviderHandler(BaseProviderHandler):
             codex_config = provider_config.get('codex_config') or {}
         else:
             codex_config = getattr(provider_config, 'codex_config', None) or {}
+
+        self._codex_config = codex_config if isinstance(codex_config, dict) else {}
 
         # Use per-provider credentials file so multiple codex providers don't share state
         default_creds = BaseProviderHandler.build_credentials_file('codex', provider_id)
@@ -1005,6 +1013,89 @@ class CodexProviderHandler(BaseProviderHandler):
     # Main Request Handler (Routes to appropriate mode)
     # =========================================================================
     
+    # ── Codex CLI mode (server-side ``codex exec``) ──────────────────────────
+
+    def _use_codex_cli(self) -> bool:
+        """OAuth2 requests go through the codex CLI when it was detected at
+        startup and codex_config.use_cli_mode is set."""
+        import aisbf.providers.codex_cli as codex_cli_mod
+        return codex_cli_mod.CODEX_CLI_MODE and bool(self._codex_config.get('use_cli_mode'))
+
+    async def _prepare_codex_home(self) -> str:
+        """
+        A private CODEX_HOME holding this provider's OAuth tokens as auth.json.
+
+        Tokens are refreshed first, so the CLI starts with a valid access token
+        and has no reason to refresh: OpenAI rotates the refresh token on every
+        refresh, and a refresh done only inside this temporary directory would
+        revoke the token AISBF has stored.  _sync_codex_home() copies back any
+        rotation that happens anyway.
+        """
+        token = await self.oauth2.get_valid_token_with_refresh()
+        creds = self.oauth2.credentials or {}
+        tokens = creds.get('tokens') or {}
+        if not token or not tokens.get('refresh_token'):
+            raise Exception("Codex OAuth2 not authenticated. Authenticate the provider in the dashboard first.")
+        account_id = tokens.get('account_id') or self._account_id_from_credentials(creds)
+        home = tempfile.mkdtemp(prefix='aisbf_codex_home_')
+        auth = {
+            'auth_mode': 'chatgpt',
+            'OPENAI_API_KEY': None,
+            'tokens': {
+                'id_token': tokens.get('id_token'),
+                'access_token': tokens.get('access_token'),
+                'refresh_token': tokens.get('refresh_token'),
+                'account_id': account_id,
+            },
+            'last_refresh': creds.get('last_refresh') or datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
+        }
+        path = os.path.join(home, 'auth.json')
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as fh:
+            json.dump(auth, fh)
+        return home
+
+    def _sync_codex_home(self, home: str) -> None:
+        """Persist tokens the CLI rotated, then delete the temporary CODEX_HOME."""
+        try:
+            with open(os.path.join(home, 'auth.json')) as fh:
+                new_tokens = (json.load(fh) or {}).get('tokens') or {}
+            creds = dict(self.oauth2.credentials or {})
+            old_tokens = creds.get('tokens') or {}
+            if new_tokens.get('refresh_token') and new_tokens.get('refresh_token') != old_tokens.get('refresh_token'):
+                creds['tokens'] = {**old_tokens, **{k: v for k, v in new_tokens.items() if v}}
+                creds['last_refresh'] = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                self.oauth2._save_credentials(creds)
+                logger.info(f"CodexProviderHandler: saved tokens rotated by the codex CLI for {self.provider_id}")
+        except Exception as e:
+            logger.warning(f"CodexProviderHandler: could not sync codex CLI tokens: {e}")
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+
+    async def _handle_request_cli_mode(self, model: str, messages: List[Dict], stream: Optional[bool],
+                                       tools: Optional[List[Dict]], tool_choice=None):
+        logger.info(f"CodexProviderHandler: using codex CLI for model {model}")
+        mcp_tools = None if tool_choice == 'none' else _openai_tools_to_anthropic(tools)
+        home = await self._prepare_codex_home()
+        if not stream:
+            try:
+                return await self._handle_codex_cli_request(messages, model, home, tools=mcp_tools)
+            finally:
+                self._sync_codex_home(home)
+
+        async def _stream():
+            try:
+                # Same shape as the OAuth2 HTTP stream: chunk dicts, then raw [DONE].
+                async for sse in self._handle_codex_cli_streaming_request(messages, model, home, tools=mcp_tools):
+                    payload = sse[len('data: '):].strip()
+                    if payload == '[DONE]':
+                        yield b"data: [DONE]\n\n"
+                    else:
+                        yield json.loads(payload)
+            finally:
+                self._sync_codex_home(home)
+        return _stream()
+
     async def handle_request(
         self,
         model: str,
@@ -1029,7 +1120,12 @@ class CodexProviderHandler(BaseProviderHandler):
             await self.apply_rate_limit()
             
             # Route to appropriate handler based on mode
-            if self._use_api_key_mode:
+            if not self._use_api_key_mode and self._use_codex_cli():
+                response = await self._handle_request_cli_mode(
+                    model=model, messages=messages, stream=stream, tools=tools,
+                    tool_choice=tool_choice,
+                )
+            elif self._use_api_key_mode:
                 response = await self._handle_request_api_key_mode(
                     model=model,
                     messages=messages,

@@ -8,6 +8,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from aisbf.config import config
 from aisbf.database import DatabaseRegistry
+from aisbf.broker_types import is_broker_provider
 
 
 logger = logging.getLogger(__name__)
@@ -57,7 +58,7 @@ def _iter_user_coderai_matches(provider_id: str) -> list[Tuple[int, Dict[str, An
             if row.get('provider_id') != provider_id:
                 continue
             provider_config = row.get('config')
-            if isinstance(provider_config, dict) and provider_config.get('type') == 'coderai':
+            if isinstance(provider_config, dict) and is_broker_provider(provider_config):
                 user_id = row.get('user_id')
                 if user_id is not None:
                     matches.append((user_id, provider_config))
@@ -72,7 +73,7 @@ def resolve_coderai_provider_owner(provider_id: str, username: Optional[str] = N
 
     if username == 'global':
         global_config = _load_global_provider_config(provider_id)
-        if global_config and global_config.get('type') == 'coderai':
+        if global_config and is_broker_provider(global_config):
             return None, global_config
         return None, None
 
@@ -98,7 +99,7 @@ def resolve_coderai_provider_owner(provider_id: str, username: Optional[str] = N
         return None, None
 
     global_config = _load_global_provider_config(provider_id)
-    if global_config and global_config.get('type') == 'coderai':
+    if global_config and is_broker_provider(global_config):
         return None, global_config
     return None, None
 
@@ -106,12 +107,12 @@ def resolve_coderai_provider_owner(provider_id: str, username: Optional[str] = N
 def resolve_coderai_provider_for_user(user_id: Optional[int], provider_id: str) -> Optional[Dict[str, Any]]:
     if user_id is None:
         provider_config = _load_global_provider_config(provider_id)
-        if provider_config and provider_config.get('type') == 'coderai':
+        if provider_config and is_broker_provider(provider_config):
             return provider_config
         return None
 
     provider_config = _load_user_provider_config(user_id, provider_id)
-    if provider_config and provider_config.get('type') == 'coderai':
+    if provider_config and is_broker_provider(provider_config):
         return provider_config
     return None
 
