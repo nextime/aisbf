@@ -61,7 +61,8 @@ packages = [
     "aisbf.payments.fiat",
     "aisbf.payments.subscription",
     "aisbf.payments.notifications",
-    "aisbf.payments.wallet"
+    "aisbf.payments.wallet",
+    "aisbf_bridge"
 ]
 # Note: Provider handler modules (base, google, openai, anthropic, claude, kilo, ollama, codex) are in aisbf.providers package
 py-modules = ["cli"]

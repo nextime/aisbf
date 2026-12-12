@@ -477,6 +477,10 @@ def initialize_app(app_state: dict, custom_config_dir=None):
         logger.info(f"Claude CLI detected at {_cli_mode_mod.CLAUDE_CLI_PATH} – CLI proxy mode enabled")
     else:
         logger.info("Claude CLI not found in PATH – using HTTP API mode")
+    from aisbf.providers.codex_cli import detect_codex_cli
+    if detect_codex_cli():
+        import aisbf.providers.codex_cli as _codex_cli_mod
+        logger.info(f"Codex CLI detected at {_codex_cli_mod.CODEX_CLI_PATH} – Codex CLI mode available")
 
     from aisbf.config import config as cfg
     from aisbf.handlers import RequestHandler, RotationHandler, AutoselectHandler

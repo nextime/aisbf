@@ -4725,7 +4725,8 @@ class RotationHandler:
         # can, but don't require it (the snapshot lookup may be unavailable).
         try:
             ptype = (self._get_provider_type(provider_id) or '').lower()
-            if ptype and ptype != 'coderai':
+            # coderai, or claude in bridge mode (aisbf-bridge over the same broker)
+            if ptype and ptype not in ('coderai', 'claude'):
                 return False
         except Exception:
             pass
@@ -4803,7 +4804,8 @@ class RotationHandler:
         is_kilo_provider = provider_type in ('kilo', 'kilocode')
         # shodan relays raw OpenAI-compatible SSE bytes from a discovered upstream,
         # exactly like the coderai/kilo pass-through path, so it shares that branch.
-        is_coderai_provider = provider_type in ('coderai', 'shodan')
+        # A claude provider in bridge mode also relays raw SSE bytes from the broker.
+        is_coderai_provider = provider_type in ('coderai', 'shodan') or getattr(handler, 'is_broker_bridge', False)
         logger.info(f"Creating streaming response for provider type: {provider_type}, is_google: {is_google_provider}, is_kilo: {is_kilo_provider}, is_coderai: {is_coderai_provider}")
         
         # Generate system_fingerprint for this request
