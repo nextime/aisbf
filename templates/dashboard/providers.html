@@ -33,6 +33,22 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 <!-- New Provider Form (hidden by default) -->
 <div id="new-provider-form" style="display: none; background: var(--bg-panel); border: 2px solid var(--color-link); border-radius: 8px; padding: 20px; margin-bottom: 20px;">
     <h3 style="margin: 0 0 20px 0; color: var(--color-link);">Add New Provider</h3>
+
+    <div class="form-group" id="free-catalog-panel" style="background: var(--bg-page); border: 1px dashed var(--color-border); border-radius: 6px; padding: 12px;">
+        <label>Start from a free endpoint (optional)</label>
+        <small style="color: var(--color-muted); display: block; margin-bottom: 8px;">Pre-configured free LLM APIs from public lists. Picking one fills in the type, endpoint, models and rate limit; you still add your own API key where the service needs sign-up.</small>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <input type="text" id="free-catalog-search" placeholder="Search by service or model (e.g. groq, deepseek, gemma)" oninput="renderFreeCatalogOptions()" style="flex:1; min-width:220px;">
+            <select id="free-catalog-signup" onchange="renderFreeCatalogOptions()" style="width:auto;">
+                <option value="any">Any sign-up</option>
+                <option value="easy">No credit card or phone</option>
+                <option value="no">No sign-up at all</option>
+            </select>
+            <button type="button" class="btn btn-secondary" onclick="clearFreeCatalogSelection()">Clear</button>
+        </div>
+        <select id="free-catalog-select" size="6" style="width:100%; margin-top:8px;" onchange="applyFreeCatalogEntry(this.value)"></select>
+        <div id="free-catalog-info" style="font-size:13px; color: var(--color-muted); margin-top:8px;">Loading the free endpoint catalog…</div>
+    </div>
     
     <div class="form-group">
         <label data-i18n="providers.provider_key_label">Provider Key (unique identifier, e.g., "gemini", "openai", "kiro")</label>
@@ -280,9 +296,100 @@ function formatPerfNumber(value, digits = 1, suffix = '') {
     return `${num.toFixed(digits)}${suffix}`;
 }
 
+// coderai, or a claude/codex provider whose CLI runs on the user's machine via aisbf-bridge.
+const CLI_BRIDGE_KINDS = {
+    claude: { label: 'Claude', cli: 'claude', plan: 'Claude Pro/Max subscription', login: 'claude' },
+    codex: { label: 'Codex', cli: 'codex', plan: 'ChatGPT plan', login: 'codex login' },
+};
+function isBrokerProvider(provider) {
+    const type = provider?.type;
+    return type === 'coderai' || (!!CLI_BRIDGE_KINDS[type] && !!provider?.[`${type}_config`]?.bridge_mode);
+}
+const BRIDGE_USERNAME = '';
+
+function setCliBridgeMode(key, kind, enabled) {
+    const p = providersData[key];
+    const section = `${kind}_config`;
+    p[section] = p[section] || {};
+    p[section].bridge_mode = !!enabled;
+    if (enabled) {
+        p.coderai_config = Object.assign({
+            transport: 'broker', broker_enabled: true, broker_mode: true,
+            broker_preferred: true, discovery_enabled: true, client_id: key
+        }, p.coderai_config || {});
+    }
+    renderProviderDetails(key);
+}
+
+function renderCliConnectionMode(key, kind, sectionConfig, coderaiConfig, brokerSession) {
+    const k = CLI_BRIDGE_KINDS[kind];
+    const bridge = !!sectionConfig.bridge_mode;
+    const safeKey = key.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    const connected = !!brokerSession.connected;
+    const meta = brokerSession.metadata || {};
+    const info = meta.bridge || {};
+    const caps = brokerSession.capabilities || {};
+    const bridgeHtml = !bridge ? '' : `
+        ${renderBridgeInstructions(key, coderaiConfig)}
+        <div class="form-group">
+            <label>Client ID</label>
+            <input type="text" value="${escHtmlAttr(coderaiConfig.client_id || key)}" onchange="updateCoderAIConfig('${safeKey}', 'client_id', this.value)" placeholder="${escHtmlAttr(key)}">
+            <small style="color: var(--color-muted); display: block; margin-top: 5px;">Must match the bridge's <code>--client-id</code> (defaults to the provider ID).</small>
+        </div>
+        <div class="form-group">
+            <label>Registration Token</label>
+            <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+                <input type="password" value="${escHtmlAttr(coderaiConfig.registration_token || '')}" onchange="updateCoderAIConfig('${safeKey}', 'registration_token', this.value)" placeholder="Generated when the provider is saved" style="flex:1; min-width:280px;">
+                <button type="button" class="btn btn-secondary" onclick="copyCoderAIToken('${safeKey}')">Copy Token</button>
+                <button type="button" class="btn btn-secondary" onclick="rotateCoderAIToken('${safeKey}')">Rotate Token</button>
+            </div>
+            <div id="coderai-token-status-${key}" style="margin-top:10px; font-size:13px; color: var(--color-muted);"></div>
+        </div>
+        <div style="padding:12px; border-radius:6px; font-size:14px; line-height:1.6; background:${connected ? 'rgba(34,197,94,0.08)' : 'rgba(248,113,113,0.08)'}; border:1px solid ${connected ? 'rgba(34,197,94,0.35)' : 'rgba(248,113,113,0.35)'};">
+            <div><strong>Bridge:</strong> ${connected ? 'Connected' : 'Not connected'}${connected && info.host ? ` from ${escHtmlAttr(info.host)}` : ''}</div>
+            ${info.version ? `<div><strong>${k.cli} CLI:</strong> ${escHtmlAttr(info.version)}</div>` : ''}
+            ${info.bridge_version ? `<div><strong>aisbf-bridge:</strong> ${escHtmlAttr(info.bridge_version)}</div>` : ''}
+            ${caps.max_concurrency ? `<div><strong>Parallel requests:</strong> ${escHtmlAttr(String(caps.max_concurrency))}</div>` : ''}
+            <div><strong>Last seen:</strong> ${escHtmlAttr(formatBrokerTimestamp(brokerSession.last_seen))}</div>
+        </div>`;
+    return `
+        <div style="background: var(--bg-panel); padding: 15px; border-radius: 5px; margin-bottom: 15px; border-left: 3px solid #4ade80;">
+            <h4 style="margin: 0 0 12px 0; color: var(--color-link);">Where ${k.label} runs</h4>
+            <label style="display:flex; align-items:flex-start; gap:10px; cursor:pointer; margin-bottom:8px;">
+                <input type="radio" name="claude-mode-${key}" ${bridge ? '' : 'checked'} onchange="setCliBridgeMode('${safeKey}', '${kind}', false)" style="margin-top:3px;">
+                <span><strong>On this server</strong><br><small style="color: var(--color-muted);">OAuth2 login or API key, or the server's own ${k.cli} CLI (settings below).</small></span>
+            </label>
+            <label style="display:flex; align-items:flex-start; gap:10px; cursor:pointer; margin-bottom:${bridge ? '15px' : '0'};">
+                <input type="radio" name="claude-mode-${key}" ${bridge ? 'checked' : ''} onchange="setCliBridgeMode('${safeKey}', '${kind}', true)" style="margin-top:3px;">
+                <span><strong>On your own computer (aisbf-bridge)</strong><br><small style="color: var(--color-muted);">Your logged-in ${k.cli} CLI and ${k.plan}. Credentials never leave your machine. Save the provider to generate the token.</small></span>
+            </label>
+            ${bridgeHtml}
+        </div>`;
+}
+
+function renderBridgeInstructions(key, coderaiConfig) {
+    const kind = ((providersData[key] || {}).type in CLI_BRIDGE_KINDS) ? providersData[key].type : 'claude';
+    const k = CLI_BRIDGE_KINDS[kind];
+    const backend = kind;
+    const server = window.location.origin + BASE_PATH;
+    const parts = [`aisbf-bridge ${backend}`, `--server ${server}`, `--provider-id ${key}`];
+    if (BRIDGE_USERNAME) parts.push(`--username ${BRIDGE_USERNAME}`);
+    const clientId = coderaiConfig.client_id;
+    if (clientId && clientId !== key) parts.push(`--client-id ${clientId}`);
+    const cmd = `export AISBF_BRIDGE_TOKEN='<registration token>'\n` + parts.join(' \\\n    ');
+    return `
+        <small style="color: var(--color-muted); display: block; margin-bottom: 10px;">
+            Uses the <strong>${k.cli}</strong> CLI logged in to your ${k.plan} on your own computer.
+            Save this provider, then on that computer install AISBF (<code>pip install aisbf</code>, which provides <code>aisbf-bridge</code>),
+            log in once with <code>${k.login}</code>, and run the command below. The bridge connects outbound over WSS, so it works behind NAT.
+            Use <code>--max-concurrency N</code> to choose how many requests run in parallel (default 4).
+        </small>
+        <pre style="background:var(--bg-input, #111); padding:10px; border-radius:5px; overflow-x:auto; font-size:12px; margin:0 0 15px 0;">${escHtmlAttr(cmd)}</pre>`;
+}
+
 function renderCoderaiCollapsedStatus(provider) {
     const coderaiConfig = provider?.coderai_config || {};
-    if (provider?.type !== 'coderai' || coderaiConfig.broker_mode === false) return '';
+    if (!isBrokerProvider(provider) || coderaiConfig.broker_mode === false) return '';
     const connected = !!coderaiConfig?.broker_session?.connected;
     const label = connected ? 'Online' : 'Offline';
     const bg = connected ? 'rgba(34,197,94,0.16)' : 'rgba(239,68,68,0.16)';
@@ -427,6 +534,7 @@ async function apiCall(method, url, body) {
 }
 
 const CLAUDE_CLI_MODE = {{ 'true' if claude_cli_mode else 'false' }};
+const CODEX_CLI_MODE = {{ 'true' if codex_cli_mode else 'false' }};
 const IS_LOCAL_CLIENT = {{ 'true' if is_local_client else 'false' }};
 const BASE_PATH = {{ (request.scope.get('root_path', '') or '') | tojson }};
 // Marker used by the AISBF Chrome Extension to auto-detect this page and configure itself.
@@ -1192,7 +1300,9 @@ function renderProviderDetails(key) {
         const extensionInstalled = !!window.aisbfOAuth2Extension;
         const oauth2Available = IS_LOCAL_CLIENT || extensionInstalled;
 
-        authFieldsHtml = `
+        const claudeBridge = !!claudeConfig.bridge_mode;
+        authFieldsHtml = renderCliConnectionMode(key, 'claude', claudeConfig, coderaiConfig, brokerSession) + `
+            <div style="display:${claudeBridge ? 'none' : 'block'};">
             <div style="background: var(--bg-panel); padding: 15px; border-radius: 5px; margin-bottom: 15px; border-left: 3px solid #4a9eff;">
                 <h4 style="margin: 0 0 15px 0; color: var(--color-link);">Claude OAuth2 Authentication</h4>
                 <small style="color: var(--color-muted); display: block; margin-bottom: 15px;">
@@ -1321,6 +1431,7 @@ function renderProviderDetails(key) {
                     <br>• We are not affiliated with Anthropic and cannot guarantee compatibility or continued functionality
                     <br><br>✅ <strong>CLI mode is different:</strong> when "Use Claude CLI mode" is enabled, AISBF proxies requests through the official <code style="background:#e8e0b0;padding:1px 4px;border-radius:3px;">claude</code> binary using <code style="background:#e8e0b0;padding:1px 4px;border-radius:3px;">claude -p</code>, which is the intended programmatic use of the official Anthropic CLI and is permitted by Claude's terms of service.
                 </p>
+            </div>
             </div>
         `;
     } else if (isCoderAIProvider) {
@@ -1613,7 +1724,9 @@ function renderProviderDetails(key) {
         `;
     } else if (isCodexProvider) {
         // Codex OAuth2 authentication fields
-        authFieldsHtml = `
+        const codexBridge = !!codexConfig.bridge_mode;
+        authFieldsHtml = renderCliConnectionMode(key, 'codex', codexConfig, coderaiConfig, brokerSession) + `
+            <div style="display:${codexBridge ? 'none' : 'block'};">
             <div style="background: var(--bg-panel); padding: 15px; border-radius: 5px; margin-bottom: 15px; border-left: 3px solid #4a9eff;">
                 <h4 style="margin: 0 0 15px 0; color: var(--color-link);">Codex OAuth2 Authentication</h4>
                 <small style="color: var(--color-muted); display: block; margin-bottom: 15px;">
@@ -1664,6 +1777,22 @@ function renderProviderDetails(key) {
                     <small style="color: var(--color-muted); display: block; margin-top: 5px;">Upload Codex OAuth2 credentials JSON file</small>
                 </div>
                 <div id="codex-upload-status-${key}" style="margin-top: 10px;"></div>
+                ${CODEX_CLI_MODE ? `
+                <div style="margin-top: 20px; padding-top: 15px; border-top: 1px solid var(--color-border);">
+                    <h5 style="margin: 0 0 8px 0; color: #4ade80;">Codex CLI detected on this server</h5>
+                    <label style="display: flex; align-items: center; gap: 10px; cursor: pointer;">
+                        <input type="checkbox" ${codexConfig.use_cli_mode ? 'checked' : ''}
+                               onchange="updateCodexConfig('${key}', 'use_cli_mode', this.checked)"
+                               style="width: 18px; height: 18px; cursor: pointer; accent-color: #4ade80;">
+                        <span style="color: var(--color-text); font-weight: 500;">Use the codex CLI (<code>codex exec</code>) for OAuth2 requests</span>
+                    </label>
+                    <small style="color: var(--color-muted); display: block; margin-top: 6px; padding-left: 28px;">
+                        Requests run through the official codex binary on this server using the OAuth2 login above.
+                        Tokens the CLI refreshes are saved back automatically. Not used when an API key is set.
+                    </small>
+                </div>
+                ` : ''}
+            </div>
             </div>
         `;
     } else {
@@ -2194,7 +2323,114 @@ function renderModels(providerKey) {
     container.innerHTML = _modelsHtml;
 }
 
+// ── Free endpoint catalog (add-provider presets) ─────────────────────────
+let freeCatalog = null;
+let freeCatalogLoading = null;
+let selectedFreeEntry = null;
+let freeCatalogAutoKey = '';
+const FREE_SIGNUP_LABELS = { no: 'no sign-up', registration: 'free account', credit_card: 'credit card on file', phone_verification: 'phone verification' };
+
+async function loadFreeCatalog() {
+    if (freeCatalog) { renderFreeCatalogOptions(); return; }
+    if (!freeCatalogLoading) {
+        freeCatalogLoading = fetch(`${BASE_PATH}/dashboard/api/free-catalog`, { headers: { 'Accept': 'application/json' } })
+            .then(r => r.json())
+            .then(data => {
+                if (!data.success) throw new Error(data.error || 'unavailable');
+                freeCatalog = data;
+            })
+            .catch(e => {
+                const info = document.getElementById('free-catalog-info');
+                if (info) info.textContent = 'Free endpoint catalog unavailable: ' + e.message;
+            })
+            .finally(() => { freeCatalogLoading = null; });
+    }
+    await freeCatalogLoading;
+    if (freeCatalog) renderFreeCatalogOptions();
+}
+
+function freeCatalogMatches(entry, query, signup) {
+    if (signup === 'no' && entry.signup !== 'no') return false;
+    if (signup === 'easy' && (entry.signup === 'credit_card' || entry.signup === 'phone_verification')) return false;
+    if (!query) return true;
+    const hay = [entry.name, entry.base_url, entry.suggested_type, ...(entry.models || []).map(m => m.id + ' ' + m.name)].join(' ').toLowerCase();
+    return query.split(/\s+/).every(term => hay.includes(term));
+}
+
+function renderFreeCatalogOptions() {
+    const select = document.getElementById('free-catalog-select');
+    const info = document.getElementById('free-catalog-info');
+    if (!select || !freeCatalog) return;
+    const query = (document.getElementById('free-catalog-search').value || '').trim().toLowerCase();
+    const signup = document.getElementById('free-catalog-signup').value;
+    const entries = freeCatalog.entries.filter(e => freeCatalogMatches(e, query, signup));
+    select.innerHTML = entries.map(e => {
+        const label = `${e.name} — ${(e.models || []).length} models · ${FREE_SIGNUP_LABELS[e.signup] || e.signup}${e.verified ? '' : ' · unverified'}`;
+        return `<option value="${escHtmlAttr(e.id)}" ${selectedFreeEntry && selectedFreeEntry.id === e.id ? 'selected' : ''}>${escHtmlAttr(label)}</option>`;
+    }).join('');
+    if (!selectedFreeEntry) {
+        const when = freeCatalog.fetched_at ? new Date(freeCatalog.fetched_at * 1000).toLocaleString() : 'unknown';
+        info.innerHTML = `${entries.length} of ${freeCatalog.entries.length} free endpoints · updated ${escHtmlAttr(when)}${freeCatalog.stale ? ' (stale)' : ''} · source: ${(freeCatalog.sources || []).map(s => escHtmlAttr(s.replace(/^https?:\/\//, ''))).join(', ')}`;
+    }
+}
+
+function applyFreeCatalogEntry(id) {
+    const entry = (freeCatalog?.entries || []).find(e => e.id === id);
+    if (!entry) return;
+    selectedFreeEntry = entry;
+    const keyInput = document.getElementById('new-provider-key');
+    const suggestedKey = (entry.slug || entry.name).toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') + '-free';
+    if (!keyInput.value.trim() || keyInput.value.trim() === freeCatalogAutoKey) {
+        keyInput.value = suggestedKey;
+        freeCatalogAutoKey = suggestedKey;
+    }
+    const typeSelect = document.getElementById('new-provider-type');
+    const hasType = Array.from(typeSelect.options).some(o => o.value === entry.suggested_type);
+    typeSelect.value = hasType ? entry.suggested_type : 'openai';
+    updateNewProviderDefaults();
+    const limits = [entry.rate_limit, entry.daily_limit, entry.credits && `credits: ${entry.credits}${entry.credits_duration ? ' (' + entry.credits_duration + ')' : ''}`].filter(Boolean);
+    const models = (entry.models || []).slice(0, 8).map(m => escHtmlAttr(m.id)).join(', ') + ((entry.models || []).length > 8 ? ', …' : '');
+    const needsNote = /\{[a-z_]+\}/.test(entry.base_url)
+        ? `<div style="color:#f59e0b;">The endpoint contains a placeholder (${escHtmlAttr((entry.needs || []).join(', ') || 'see URL')}); edit it after creating the provider.</div>` : '';
+    document.getElementById('free-catalog-info').innerHTML = `
+        <div><strong>${escHtmlAttr(entry.name)}</strong>${entry.verified ? '' : ' <span style="color:#f59e0b;">(unverified listing)</span>'} → type <code>${escHtmlAttr(typeSelect.value)}</code></div>
+        <div>Endpoint: <code>${escHtmlAttr(entry.base_url)}</code></div>
+        <div>Sign-up: ${escHtmlAttr(FREE_SIGNUP_LABELS[entry.signup] || entry.signup || 'unknown')}${entry.api_key_required ? ' · API key required' : ''}${entry.key_help_url ? ` · <a href="${escHtmlAttr(entry.key_help_url)}" target="_blank" rel="noopener noreferrer">get a key</a>` : ''}</div>
+        ${limits.length ? `<div>Limits: ${escHtmlAttr(limits.join(' · '))}</div>` : ''}
+        <div>Models: ${models}</div>
+        ${needsNote}
+        <div style="margin-top:4px;">Listed by ${escHtmlAttr(entry.source)}; limits change often, so check the provider's own page.</div>`;
+}
+
+function clearFreeCatalogSelection() {
+    selectedFreeEntry = null;
+    const keyInput = document.getElementById('new-provider-key');
+    if (keyInput && keyInput.value.trim() === freeCatalogAutoKey) keyInput.value = '';
+    freeCatalogAutoKey = '';
+    const search = document.getElementById('free-catalog-search');
+    if (search) search.value = '';
+    renderFreeCatalogOptions();
+}
+
+function applyFreeCatalogToProvider(provider) {
+    const entry = selectedFreeEntry;
+    if (!entry) return;
+    provider.name = entry.name;
+    provider.endpoint = entry.base_url;
+    provider.api_key_required = !!entry.api_key_required;
+    if (entry.anonymous_key) provider.api_key = entry.anonymous_key;
+    if (entry.rpm) provider.client_rate_limit_rpm = entry.rpm;
+    provider.models = (entry.models || []).map(m => {
+        const model = { name: m.id, description: `${m.name} (free via ${entry.name})` };
+        if (m.context_length) model.context_length = m.context_length;
+        return model;
+    });
+}
+
 function showAddProviderForm() {
+    selectedFreeEntry = null;
+    freeCatalogAutoKey = '';
+    loadFreeCatalog();
     document.getElementById('new-provider-form').style.display = 'block';
     document.getElementById('add-provider-btn').style.display = 'none';
     document.getElementById('new-provider-key').value = '';
@@ -3328,6 +3564,9 @@ async function confirmAddProvider() {
             public_models: {}
         };
     }
+
+    applyFreeCatalogToProvider(providersData[key]);
+    selectedFreeEntry = null;
 
     // Immediately persist the new provider
     try {

@@ -54,6 +54,11 @@ HEARTBEAT_POLL_SECONDS = 1
 PERFORMANCE_WINDOW_SIZE = 100
 # How often (seconds) the slow-path polling checks session liveness.
 LIVENESS_CHECK_INTERVAL = 5.0
+# touch() runs for every inbound frame, including each streamed chunk.  The
+# in-memory last_seen is always updated, but the shared-cache write is throttled
+# to once per interval per session (the TTL is SESSION_TTL_SECONDS, refreshed
+# by the heartbeat loop anyway), so parallel streams don't queue behind cache I/O.
+TOUCH_FLUSH_INTERVAL_SECONDS = 5.0
 
 
 class BrokerPlaceholderWebSocket:
@@ -100,6 +105,8 @@ class CoderAIBroker:
         self._cache = get_cache_manager()
         # Unique per process restart – never written to the shared cache.
         self._node_id = uuid.uuid4().hex
+        # session_id -> monotonic time of the last shared-cache flush from touch().
+        self._last_touch_flush: Dict[str, float] = {}
 
     # ------------------------------------------------------------------ keys
 
@@ -373,6 +380,7 @@ class CoderAIBroker:
     async def unregister(self, session_id: str) -> None:
         # Cancel heartbeat first – no more TTL refreshes after this point.
         self._stop_heartbeat(session_id)
+        self._last_touch_flush.pop(session_id, None)
         async with self._lock:
             session = self._sessions_by_id.get(session_id)
             if not session:
@@ -405,6 +413,11 @@ class CoderAIBroker:
                 session.metadata.update(self._normalize_hardware_metadata(metadata))
             if capabilities:
                 session.capabilities = dict(capabilities)
+            now = time.monotonic()
+            changed = bool(metadata or capabilities)
+            if not changed and now - self._last_touch_flush.get(session_id, 0.0) < TOUCH_FLUSH_INTERVAL_SECONDS:
+                return session
+            self._last_touch_flush[session_id] = now
             meta_key, payload = self._build_session_cache_payload(session)
         # touch() runs for EVERY inbound WebSocket frame (heartbeat / response). Flush
         # the shared-cache TTL refresh in a worker thread so its synchronous Redis I/O
@@ -485,7 +498,16 @@ class CoderAIBroker:
         self, provider_id: str, client_id: Optional[str] = None
     ) -> Optional[Dict[str, Any]]:
         if client_id:
-            # Shared cache is the first source of truth for status queries.
+            # A live WebSocket on this node is authoritative and needs no cache I/O:
+            # this lookup runs twice per request, so skipping the synchronous cache
+            # read here keeps it off the event loop on the common single-node path.
+            async with self._lock:
+                local = self._sessions_by_key.get(self._session_key(provider_id, client_id))
+                if local and not local.closed:
+                    _meta_key, payload = self._build_session_cache_payload(local)
+                    payload["connected"] = True
+                    return payload
+            # Shared cache is the source of truth for sessions owned by other nodes.
             payload = self._cache.broker_get(self._session_meta_key(provider_id, client_id))
             if payload and isinstance(payload, dict):
                 payload["connected"] = not bool(payload.get("closed"))
@@ -525,7 +547,10 @@ class CoderAIBroker:
             if not session:
                 return
             session.recent_requests.append(self._estimate_performance_sample(message, pending.created_at))
-            self._store_session_cache(session)
+            meta_key, payload = self._build_session_cache_payload(session)
+        # Off the loop and outside the lock: one synchronous cache write per request
+        # must not stall other requests' frames.
+        await asyncio.to_thread(self._flush_session_cache, meta_key, payload)
 
     async def send_request(
         self,

@@ -5,6 +5,7 @@ Extracted from main.py.
 import time
 import hashlib
 import logging
+from aisbf.broker_types import is_cli_bridge
 import asyncio
 from typing import Optional
 
@@ -19,6 +20,8 @@ _background_tasks: set = set()
 
 def _is_broker_only_coderai(provider_config) -> bool:
     provider_type = getattr(provider_config, 'type', '')
+    if is_cli_bridge(provider_config):
+        return True
     if provider_type != 'coderai':
         return False
     coderai_config = getattr(provider_config, 'coderai_config', None) or {}

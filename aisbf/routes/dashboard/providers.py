@@ -3,6 +3,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, HTMLResponse, Resp
 from typing import Optional
 import json, logging, os, time, re
 import secrets
+from aisbf.broker_types import is_broker_provider
 from pathlib import Path
 from datetime import datetime, timedelta
 from aisbf.database import DatabaseRegistry
@@ -171,7 +172,7 @@ def _json_parse_bootstrap(payload) -> str:
 
 def _ensure_coderai_token(provider_config: dict) -> dict:
     stamped = dict(provider_config or {})
-    if stamped.get('type') != 'coderai':
+    if not is_broker_provider(stamped):
         return stamped
     coderai_config = stamped.get('coderai_config')
     if not isinstance(coderai_config, dict):
@@ -232,7 +233,7 @@ def _validate_runpod_provider_config(provider_id: str, provider_config: dict) ->
 
 
 def _validate_coderai_provider_config(provider_id: str, provider_config: dict) -> None:
-    if not isinstance(provider_config, dict) or provider_config.get('type') != 'coderai':
+    if not isinstance(provider_config, dict) or not is_broker_provider(provider_config):
         return
     coderai_config = provider_config.get('coderai_config') or {}
     broker_enabled = coderai_config.get('broker_enabled', True)
@@ -264,7 +265,7 @@ async def _load_coderai_broker_status_map() -> dict[str, dict]:
 
 def _augment_provider_broker_status(provider_id: str, provider_config: dict, broker_status_map: dict[str, dict]) -> dict:
     stamped = dict(provider_config)
-    if stamped.get('type') != 'coderai':
+    if not is_broker_provider(stamped):
         return stamped
     status = broker_status_map.get(provider_id)
     coderai_config = dict(stamped.get('coderai_config') or {})
@@ -311,6 +312,11 @@ def _resource_change_event(existing_config: dict | None, new_config: dict | None
     if existing_config is not None and new_config is not None:
         return f"{base_saved}_updated"
     return base_removed
+
+def _codex_cli_detected() -> bool:
+    import aisbf.providers.codex_cli as codex_cli_mod
+    return codex_cli_mod.CODEX_CLI_MODE
+
 
 def init(config, templates, server_config=None, claude_cli_mode=False):
     global _config, _templates, _server_config, _claude_cli_mode
@@ -568,6 +574,7 @@ async def dashboard_providers(request: Request):
             "studio_adapter_choices": serialize_studio_adapter_choices(),
             "studio_adapter_profile_choices": serialize_studio_adapter_profile_choices(),
             "claude_cli_mode": _claude_cli_mode,
+            "codex_cli_mode": _codex_cli_detected(),
             "is_local_client": _is_local_client(request),
             "success": "Configuration saved successfully!" if success else None
         }
@@ -588,6 +595,7 @@ async def dashboard_providers(request: Request):
             "studio_adapter_profile_choices": serialize_studio_adapter_profile_choices(),
             "user_id": current_user_id,
             "claude_cli_mode": _claude_cli_mode,
+            "codex_cli_mode": _codex_cli_detected(),
             "is_local_client": _is_local_client(request),
             "success": "Configuration saved successfully!" if success else None
         }
@@ -681,7 +689,7 @@ async def _auto_detect_provider_models(provider_key: str, provider: dict) -> lis
         
         # Check if this is a Kilo or CoderAI provider (by type or by endpoint URL)
         is_kilo_provider = provider_type in ('kilo', 'kilocode')
-        is_coderai_provider = provider_type == 'coderai'
+        is_coderai_provider = is_broker_provider(provider)
         if not is_kilo_provider:
             # Also check endpoint URL for Kilo domains
             kilo_domains = ['kilocode.ai', 'api.kilo.ai', 'kilo.ai']
@@ -691,8 +699,8 @@ async def _auto_detect_provider_models(provider_key: str, provider: dict) -> lis
                     break
 
         if is_coderai_provider:
-            from aisbf.providers.coderai import CoderAIProviderHandler
-            handler = CoderAIProviderHandler(provider_key, api_key=api_key or None, provider_config=provider)
+            from aisbf.providers import resolve_handler_class
+            handler = resolve_handler_class(provider_type, provider)(provider_key, api_key=api_key or None, provider_config=provider)
             models = await handler.get_models()
             detected_models = []
             for model in models:
@@ -911,6 +919,7 @@ async def dashboard_providers_save(request: Request, config: str = Form(...)):
                     "studio_adapter_choices": serialize_studio_adapter_choices(),
                     "studio_adapter_profile_choices": serialize_studio_adapter_profile_choices(),
                     "claude_cli_mode": _claude_cli_mode,
+            "codex_cli_mode": _codex_cli_detected(),
                     "is_local_client": _is_local_client(request),
                     "success": success_msg
                 }
@@ -937,6 +946,7 @@ async def dashboard_providers_save(request: Request, config: str = Form(...)):
                     "studio_adapter_profile_choices": serialize_studio_adapter_profile_choices(),
                     "user_id": current_user_id,
                     "claude_cli_mode": _claude_cli_mode,
+            "codex_cli_mode": _codex_cli_detected(),
                     "is_local_client": _is_local_client(request),
                     "success": success_msg
                 }
@@ -976,6 +986,7 @@ async def dashboard_providers_save(request: Request, config: str = Form(...)):
                     "studio_adapter_choices": serialize_studio_adapter_choices(),
                     "studio_adapter_profile_choices": serialize_studio_adapter_profile_choices(),
                     "claude_cli_mode": _claude_cli_mode,
+            "codex_cli_mode": _codex_cli_detected(),
                     "is_local_client": _is_local_client(request),
                     "error": f"{error_prefix}: {str(e)}"
                 }
@@ -998,6 +1009,7 @@ async def dashboard_providers_save(request: Request, config: str = Form(...)):
                     "studio_adapter_profile_choices": serialize_studio_adapter_profile_choices(),
                     "user_id": current_user_id,
                     "claude_cli_mode": _claude_cli_mode,
+            "codex_cli_mode": _codex_cli_detected(),
                     "is_local_client": _is_local_client(request),
                     "error": f"{error_prefix}: {str(e)}"
                 }
@@ -2081,7 +2093,7 @@ async def api_provider_coderai_token_rotate(request: Request, provider_id: str):
                 full_config = json.load(f)
             providers = full_config.get('providers', full_config)
             provider_config = providers.get(provider_id)
-            if not isinstance(provider_config, dict) or provider_config.get('type') != 'coderai':
+            if not isinstance(provider_config, dict) or not is_broker_provider(provider_config):
                 return JSONResponse({"success": False, "error": "CoderAI provider not found"}, status_code=404)
             provider_config.setdefault('coderai_config', {})
             provider_config['coderai_config']['registration_token'] = secrets.token_urlsafe(32)
@@ -2097,7 +2109,7 @@ async def api_provider_coderai_token_rotate(request: Request, provider_id: str):
             db = DatabaseRegistry.get_config_database()
             record = db.get_user_provider(current_user_id, provider_id)
             provider_config = record['config'] if record else None
-            if not isinstance(provider_config, dict) or provider_config.get('type') != 'coderai':
+            if not isinstance(provider_config, dict) or not is_broker_provider(provider_config):
                 return JSONResponse({"success": False, "error": "CoderAI provider not found"}, status_code=404)
             provider_config.setdefault('coderai_config', {})
             provider_config['coderai_config']['registration_token'] = secrets.token_urlsafe(32)
@@ -2163,6 +2175,26 @@ async def api_provider_delete(request: Request, provider_id: str):
     except Exception as e:
         logger.error(f"api_provider_delete error: {e}", exc_info=True)
         return JSONResponse({"success": False, "error": str(e)}, status_code=500)
+
+
+@router.get("/dashboard/api/free-catalog")
+async def api_free_catalog(request: Request, refresh: bool = Query(False)):
+    """Pre-configured free LLM endpoints (from public lists) for the add-provider form.
+
+    Available to every dashboard user; forcing a refetch is admin-only.
+    """
+    auth_check = require_dashboard_auth(request)
+    if auth_check:
+        return JSONResponse({"success": False, "error": "Not authenticated"}, status_code=401)
+    if refresh and request.session.get('role') != 'admin':
+        refresh = False
+    from aisbf.free_catalog import free_catalog
+    try:
+        catalog = await free_catalog.get(refresh=refresh)
+    except Exception as e:
+        logger.warning(f"Free catalog unavailable: {e}")
+        return JSONResponse({"success": False, "error": f"Free endpoint catalog unavailable: {e}"}, status_code=502)
+    return JSONResponse({"success": True, **catalog})
 
 
 @router.get("/dashboard/api/providers/manual-status")

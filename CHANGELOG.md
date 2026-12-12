@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Claude and Codex CLIs on your own computer (bridge mode)**: the `claude` and `codex` providers can run their CLI on the user's machine via the new `aisbf-bridge` client (`aisbf-bridge claude|codex`). It uses that machine's own subscription login and connects outbound to AISBF over the CoderAI WSS broker. Choose this per provider under "Where Claude/Codex runs" (`<type>_config.bridge_mode`). Each request runs as its own CLI subprocess, with a configurable parallelism cap. See `docs/cli-bridge.md`.
+- **Codex CLI mode on the server** (`codex_config.use_cli_mode`, shown when `codex` is on PATH): OAuth2 requests go through `codex exec --json` with a private `CODEX_HOME` per request. Refresh tokens the CLI rotates are saved back to AISBF.
+- **Tool calling through the codex CLI**, using the same MCP shim as the claude CLI.
+- **Free endpoint catalog**: the add-provider form (admin and user) offers presets for free OpenAI-compatible LLM APIs from the public Free-LLM list, filling in type, endpoint, models and RPM limit. `GET /dashboard/api/free-catalog`.
+
+### Changed
+- The Claude CLI subprocess runner and its MCP shim moved to the stdlib-only `aisbf_bridge` package, which the server and the bridge share.
+- Broker performance: `touch()` refreshes the shared cache at most every 5 s per session instead of on every streamed chunk. A session owned by this node is resolved without a cache read. Request metrics are written off the event loop.
+
 ## [0.99.57] - 2026-04-23
 
 ### Added
