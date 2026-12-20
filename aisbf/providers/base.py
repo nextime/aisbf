@@ -21,6 +21,10 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 Why did the programmer quit his job? Because he didn't get arrays!
 """
 import asyncio
+import hashlib
+import json as _json
+import re
+import threading
 import time
 import os
 import random
@@ -238,6 +242,144 @@ def is_request_scoped_error(error) -> bool:
         or 'Cannot decode visions' in text
         or '429 Too Many Requests' in text
     )
+
+
+# ---------------------------------------------------------------------------
+# Upstream credential rejection ("needs_reauth")
+#
+# An upstream 401/403 means the provider rejected the credentials aisbf holds
+# for it. That is not a transient fault: retrying, cooling down for 5 minutes and
+# retrying again can never succeed until an administrator re-authenticates. So it
+# lives OUTSIDE the three-strike failure budget and the cooldown, in its own
+# state that persists until the stored credentials change. While a provider is in
+# it, requests are answered with 424 provider_credentials_invalid without
+# calling upstream.
+# ---------------------------------------------------------------------------
+_AUTH_STATUSES = frozenset({401, 403})
+
+PROVIDER_CREDENTIALS_INVALID_MESSAGE = (
+    "The upstream provider rejected aisbf's stored credentials. "
+    "An aisbf administrator must re-authenticate this provider. Retrying will not help."
+)
+
+
+def is_auth_error(error) -> bool:
+    """True when an upstream rejected the credentials (HTTP 401 or 403).
+
+    Prefers the structured status code; falls back to the message for handlers
+    that wrap the upstream error in a plain Exception (streaming paths, e.g.
+    "Kilo API streaming error (401): ...", or the OpenAI SDK's "Error code: 401").
+    """
+    if error is None:
+        return False
+    status = extract_http_status(error)
+    if status is not None:
+        return status in _AUTH_STATUSES
+    text = str(error or '')
+    return bool(re.search(
+        r"(Error code:\s*40[13]\b|streaming error \(40[13]\)|\b40[13] (Unauthorized|Forbidden)\b|"
+        r"status(?:_code)?[=: ]+40[13]\b|INVALID_TOKEN)",
+        text,
+    ))
+
+
+def provider_credentials_invalid_body(provider_id: str) -> Dict[str, Any]:
+    """The OpenAI-style error body returned with HTTP 424."""
+    return {
+        "error": {
+            "type": "provider_auth_error",
+            "code": "provider_credentials_invalid",
+            "provider": provider_id,
+            "message": PROVIDER_CREDENTIALS_INVALID_MESSAGE,
+        }
+    }
+
+
+try:
+    from fastapi import HTTPException as _HTTPException
+except Exception:  # pragma: no cover - fastapi is a hard dependency of the app
+    _HTTPException = Exception
+
+
+class ProviderCredentialsInvalid(_HTTPException):
+    """HTTP 424: the upstream rejected aisbf's stored credentials for a provider.
+
+    A subclass of HTTPException so every existing ``except HTTPException: raise``
+    lets it through; main.py registers a handler that renders the OpenAI-style
+    body (provider_credentials_invalid_body) instead of FastAPI's {"detail": ...}.
+    """
+
+    def __init__(self, provider_id: str):
+        self.provider_id = provider_id
+        super().__init__(status_code=424, detail=provider_credentials_invalid_body(provider_id))
+
+
+# (user_id, provider_id) -> {"since", "fingerprint", "status"}. Module-level
+# because handlers are built per request; the fingerprint (a hash, never the
+# credential itself) is what makes the state end when the credentials change.
+_needs_reauth_state: Dict[Any, Dict[str, Any]] = {}
+_needs_reauth_lock = threading.Lock()
+# Persisted so a restart keeps answering 424 (and /health keeps showing it)
+# instead of hitting the upstream again with credentials it already rejected.
+# Holds only provider ids, timestamps, statuses and credential *hashes*.
+NEEDS_REAUTH_STATE_FILE = os.path.expanduser("~/.aisbf/needs_reauth.json")
+
+
+def _needs_reauth_key_str(key) -> str:
+    user_id, provider_id = key
+    return f"{'' if user_id is None else user_id}|{provider_id}"
+
+
+def _persist_needs_reauth_locked() -> None:
+    try:
+        data = {_needs_reauth_key_str(k): v for k, v in _needs_reauth_state.items()}
+        os.makedirs(os.path.dirname(NEEDS_REAUTH_STATE_FILE), exist_ok=True)
+        tmp = NEEDS_REAUTH_STATE_FILE + ".tmp"
+        with open(tmp, "w") as fh:
+            _json.dump(data, fh)
+        os.replace(tmp, NEEDS_REAUTH_STATE_FILE)
+    except Exception:
+        pass
+
+
+def _load_needs_reauth_state() -> None:
+    try:
+        with open(NEEDS_REAUTH_STATE_FILE) as fh:
+            data = _json.load(fh)
+    except Exception:
+        return
+    if not isinstance(data, dict):
+        return
+    with _needs_reauth_lock:
+        for k, v in data.items():
+            if not isinstance(v, dict) or '|' not in k:
+                continue
+            uid, pid = k.split('|', 1)
+            try:
+                user_id = int(uid) if uid else None
+            except ValueError:
+                user_id = uid
+            _needs_reauth_state[(user_id, pid)] = v
+
+
+def needs_reauth_snapshot() -> Dict[str, Dict[str, Any]]:
+    """Providers currently in needs_reauth, for /health. Keys are provider ids
+    (prefixed with ``u<user_id>:`` for user-scoped providers)."""
+    with _needs_reauth_lock:
+        out = {}
+        for (user_id, provider_id), entry in _needs_reauth_state.items():
+            key = provider_id if user_id is None else f"u{user_id}:{provider_id}"
+            out[key] = {"since": entry.get("since"), "upstream_status": entry.get("status")}
+        return out
+
+
+def reset_needs_reauth_state() -> None:
+    """Forget every needs_reauth entry (tests)."""
+    with _needs_reauth_lock:
+        _needs_reauth_state.clear()
+
+
+_load_needs_reauth_state()
 
 
 class AnthropicFormatConverter:
@@ -1784,10 +1926,153 @@ class BaseProviderHandler:
             await self._throttle(slot, rate_limit, f"Model {model}")
             self.model_last_request_time[model] = time.time()
 
+    # -- needs_reauth -------------------------------------------------------
+
+    def _needs_reauth_key(self):
+        return (getattr(self, 'user_id', None), self.provider_id)
+
+    def credential_fingerprint(self) -> str:
+        """A hash of the credentials this handler would send upstream.
+
+        Covers the API key, any loaded OAuth2/credential object, the provider
+        config's api_key and the credential files on disk (path, mtime, size).
+        Only the digest is kept or compared; nothing here is ever logged.
+        """
+        h = hashlib.sha256()
+
+        def feed(label, value):
+            if value is None:
+                return
+            try:
+                blob = _json.dumps(value, sort_keys=True, default=str)
+            except Exception:
+                blob = repr(value)
+            h.update(label.encode())
+            h.update(b'\0')
+            h.update(blob.encode('utf-8', 'replace'))
+            h.update(b'\0')
+
+        feed('api_key', getattr(self, 'api_key', None))
+        for attr in ('oauth2', 'auth', '_auth', 'oauth', '_oauth2'):
+            obj = getattr(self, attr, None)
+            if obj is None:
+                continue
+            creds = getattr(obj, 'credentials', None)
+            if isinstance(creds, dict):
+                feed(f'{attr}.credentials', creds)
+        cfg = getattr(self, 'user_provider_config', None)
+        if cfg is None:
+            try:
+                cfg = config.providers.get(self.provider_id)
+            except Exception:
+                cfg = None
+        if isinstance(cfg, dict):
+            feed('config.api_key', cfg.get('api_key'))
+        elif cfg is not None:
+            feed('config.api_key', getattr(cfg, 'api_key', None))
+
+        paths = set()
+        for attr in ('_credentials_file', 'credentials_file', '_creds_file'):
+            p = getattr(self, attr, None)
+            if isinstance(p, str) and p:
+                paths.add(os.path.expanduser(p))
+        try:
+            import glob
+            paths.update(glob.glob(os.path.expanduser(f"~/.aisbf/*_{self.provider_id}_credentials.json")))
+        except Exception:
+            pass
+        for p in sorted(paths):
+            try:
+                st = os.stat(p)
+                feed(f'file:{p}', [st.st_mtime_ns, st.st_size])
+            except OSError:
+                feed(f'file:{p}', 'missing')
+        return h.hexdigest()
+
+    def needs_reauth(self) -> bool:
+        """True while the upstream has rejected these exact credentials.
+
+        The state ends by itself as soon as the credentials change (new token,
+        new key, re-authenticated credentials file): the next request then goes
+        upstream again.
+        """
+        key = self._needs_reauth_key()
+        with _needs_reauth_lock:
+            entry = _needs_reauth_state.get(key)
+        if not entry:
+            return False
+        try:
+            current = self.credential_fingerprint()
+        except Exception:
+            return True
+        if current == entry.get('fingerprint'):
+            return True
+        with _needs_reauth_lock:
+            if _needs_reauth_state.get(key) is entry:
+                _needs_reauth_state.pop(key, None)
+                _persist_needs_reauth_locked()
+        import logging
+        logging.getLogger(__name__).warning(
+            f"Provider {self.provider_id}: credentials changed — leaving needs_reauth, "
+            f"next request will go upstream"
+        )
+        return False
+
+    def mark_needs_reauth(self, error=None) -> bool:
+        """Put the provider in needs_reauth. Returns True on the transition (and
+        logs exactly one ALERT for it), False if it was already there."""
+        import logging
+        key = self._needs_reauth_key()
+        try:
+            fingerprint = self.credential_fingerprint()
+        except Exception:
+            fingerprint = None
+        status = extract_http_status(error) if error is not None else None
+        with _needs_reauth_lock:
+            existing = _needs_reauth_state.get(key)
+            if existing and existing.get('fingerprint') == fingerprint:
+                return False
+            _needs_reauth_state[key] = {
+                'since': time.time(),
+                'fingerprint': fingerprint,
+                'status': status,
+            }
+            _persist_needs_reauth_locked()
+        # A credential rejection is not a health failure: drop whatever the
+        # three-strike budget counted for it and any cooldown it armed.
+        self.error_tracking['failures'] = 0
+        if self.error_tracking.get('disabled_until'):
+            self._clear_disabled_until()
+        scope = 'global' if key[0] is None else f'user {key[0]}'
+        logging.getLogger(__name__).error(
+            f"ALERT provider_needs_reauth: provider={self.provider_id} scope={scope} "
+            f"upstream_status={status if status is not None else 'unknown'} — upstream rejected "
+            f"aisbf's stored credentials; requests answer 424 without calling upstream "
+            f"until an administrator re-authenticates this provider"
+        )
+        return True
+
+    def clear_needs_reauth(self) -> None:
+        with _needs_reauth_lock:
+            if _needs_reauth_state.pop(self._needs_reauth_key(), None) is not None:
+                _persist_needs_reauth_locked()
+
     def record_failure(self):
         import logging
+        import sys
         logger = logging.getLogger(__name__)
-        
+
+        # Called from inside an ``except`` block by most handlers: if the error
+        # being handled is a credential rejection (401/403) it is not a health
+        # failure and must not count toward the three-strike cooldown.
+        current_exc = sys.exc_info()[1]
+        if current_exc is not None and is_auth_error(current_exc):
+            logger.warning(
+                f"Provider {self.provider_id}: upstream rejected credentials "
+                f"(status={extract_http_status(current_exc)}); not counted toward the failure budget"
+            )
+            return
+
         self.error_tracking['failures'] += 1
         self.error_tracking['last_failure'] = time.time()
         
@@ -1828,9 +2113,10 @@ class BaseProviderHandler:
         
         was_disabled = self.error_tracking.get('disabled_until') is not None
         previous_failures = self.error_tracking.get('failures', 0)
-        
+
         self.error_tracking['failures'] = 0
         self._clear_disabled_until()
+        self.clear_needs_reauth()
 
         # Record success in adaptive rate limiter
         self.adaptive_limiter.record_success()
