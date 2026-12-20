@@ -39,7 +39,12 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse, Response
 from .models import ChatCompletionRequest, ChatCompletionResponse
 from .providers import get_provider_handler, RateLimitError
-from .providers.base import is_request_scoped_error
+from .providers.base import (
+    is_request_scoped_error,
+    is_auth_error,
+    extract_http_status,
+    ProviderCredentialsInvalid,
+)
 from .config import config
 from .studio import infer_model_capabilities
 from .studio_adapters import effective_studio_adapter, infer_studio_adapter_profile, adapt_studio_payload_with_profile
@@ -109,7 +114,79 @@ def _should_record_failure(error) -> bool:
         not _is_coderai_warmup_error(error)
         and not _is_upstream_rate_limit(error)
         and not is_request_scoped_error(error)
+        and not is_auth_error(error)
     )
+
+
+def _handler_needs_reauth(handler) -> bool:
+    check = getattr(handler, 'needs_reauth', None)
+    if not callable(check):
+        return False
+    try:
+        return bool(check())
+    except Exception:
+        return False
+
+
+def _is_upstream_timeout(error) -> bool:
+    if isinstance(error, (asyncio.TimeoutError, TimeoutError)):
+        return True
+    names = {cls.__name__ for cls in type(error).__mro__}
+    return bool(names & {'TimeoutException', 'APITimeoutError', 'ReadTimeout', 'ConnectTimeout',
+                         'WriteTimeout', 'PoolTimeout', 'ServerTimeoutError'})
+
+
+def _is_upstream_connection_error(error) -> bool:
+    names = {cls.__name__ for cls in type(error).__mro__}
+    return bool(names & {'ConnectError', 'APIConnectionError', 'RemoteProtocolError',
+                         'ClientConnectorError', 'ServerDisconnectedError'})
+
+
+_STATUS_IN_TEXT = re.compile(r"(?:Error code:\s*|streaming error \(|status(?:_code)?[=: ]+)(\d{3})\b")
+
+
+def _upstream_status(error):
+    status = extract_http_status(error)
+    if status is not None:
+        return status
+    m = _STATUS_IN_TEXT.search(str(error or ''))
+    return int(m.group(1)) if m else None
+
+
+def _http_error_for_upstream(error, handler, provider_id: str, *, stored_credentials: bool = True) -> HTTPException:
+    """Map an exception from a provider call to the HTTP error the client gets.
+
+    * aisbf's own HTTPException passes through unchanged.
+    * upstream 401/403 with aisbf's stored credentials -> needs_reauth + 424
+      provider_credentials_invalid (with a client-supplied key it is the
+      client's problem, so the upstream status is passed through).
+    * upstream 429 / quota -> 429 (unchanged behaviour).
+    * timeout -> 504; upstream 5xx or connection failure -> 502;
+      other upstream 4xx -> the same status.
+    * anything else is aisbf's own bug -> 500.
+    """
+    if isinstance(error, HTTPException):
+        return error
+    if is_auth_error(error):
+        if stored_credentials:
+            mark = getattr(handler, 'mark_needs_reauth', None)
+            if callable(mark):
+                try:
+                    mark(error)
+                except Exception as mark_error:
+                    logging.getLogger(__name__).warning(f"mark_needs_reauth failed for {provider_id}: {mark_error}")
+            return ProviderCredentialsInvalid(provider_id)
+        return HTTPException(status_code=_upstream_status(error) or 401, detail=str(error))
+    if _is_upstream_rate_limit(error):
+        return HTTPException(status_code=429, detail=str(error))
+    if _is_upstream_timeout(error):
+        return HTTPException(status_code=504, detail=f"Upstream provider '{provider_id}' timed out: {error}")
+    status = _upstream_status(error)
+    if status is not None and 400 <= status < 500:
+        return HTTPException(status_code=status, detail=str(error))
+    if (status is not None and status >= 500) or _is_upstream_connection_error(error):
+        return HTTPException(status_code=502, detail=f"Upstream provider '{provider_id}' error: {error}")
+    return HTTPException(status_code=500, detail=str(error))
 
 
 def _raise_if_provider_unavailable(handler, provider_id: str) -> None:
@@ -130,6 +207,13 @@ def _raise_if_provider_unavailable(handler, provider_id: str) -> None:
       calling upstream would just fail again, so a direct call is still rejected,
       with the reason logged and echoed in the response detail.
     """
+    if _handler_needs_reauth(handler):
+        logging.getLogger(__name__).warning(
+            f"[{provider_id}] Rejecting request with 424: provider needs re-authentication "
+            f"(upstream rejected the stored credentials); upstream not called"
+        )
+        raise ProviderCredentialsInvalid(provider_id)
+
     if not handler.is_rate_limited():
         return
 
@@ -152,7 +236,12 @@ def _raise_if_provider_unavailable(handler, provider_id: str) -> None:
     logging.getLogger(__name__).warning(
         f"[{provider_id}] Rejecting request with 503: provider is {reason}"
     )
-    raise HTTPException(status_code=503, detail=f"Provider '{provider_id}' is {reason}")
+    retry_after = max(1, int((cooldown_until if in_failure_cooldown else usage_until) - now) + 1)
+    raise HTTPException(
+        status_code=503,
+        detail=f"Provider '{provider_id}' is {reason}",
+        headers={"Retry-After": str(retry_after)},
+    )
 
 
 def _provider_in_availability_cooldown(handler) -> bool:
@@ -164,6 +253,10 @@ def _provider_in_availability_cooldown(handler) -> bool:
     ``enabled: false``. It must never knock a provider out of a rotation it is
     still a member of, nor out of other rotations, nor out of direct calls.
     """
+    # A provider whose stored credentials the upstream rejected is skipped like
+    # an unavailable one: calling it can only fail again until re-authenticated.
+    if _handler_needs_reauth(handler):
+        return True
     now = time.time()
     failure_until = handler.error_tracking.get('disabled_until') if getattr(handler, 'error_tracking', None) else None
     usage_until = getattr(handler, '_usage_disabled_until', None)
@@ -1190,7 +1283,7 @@ class RequestHandler:
             # or fail over on a real signal instead of a generic server error.
             if _is_upstream_rate_limit(e):
                 raise HTTPException(status_code=429, detail=str(e))
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _http_error_for_upstream(e, handler, provider_id, stored_credentials=not api_key_required)
 
     async def handle_streaming_chat_completion(self, request: Request, provider_id: str, request_data: Dict):
         autoselect_id = request_data.get('_autoselect_id')
@@ -1931,7 +2024,14 @@ class RequestHandler:
                 except Exception as analytics_error:
                     logger.warning(f"Analytics recording for failed streaming request failed: {analytics_error}")
                 
-                error_dict = {"error": str(e)}
+                if is_auth_error(e) and not api_key_required:
+                    # Headers are already sent (200), so the status cannot become 424
+                    # here; mark needs_reauth so the NEXT request gets a real 424
+                    # without calling upstream, and send the same error body in-stream.
+                    _cred_error = _http_error_for_upstream(e, handler, provider_id, stored_credentials=True)
+                    error_dict = _cred_error.detail
+                else:
+                    error_dict = {"error": str(e)}
                 yield f"data: {json.dumps(error_dict)}\n\n".encode('utf-8')
 
         return StreamingResponse(stream_generator(effective_context), media_type="text/event-stream")
@@ -2167,7 +2267,7 @@ class RequestHandler:
             
             return enhanced_models
         except Exception as e:
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _http_error_for_upstream(e, handler, provider_id, stored_credentials=not provider_config.api_key_required)
     
     def _infer_context_window(self, model_name: str, provider_type: str) -> int:
         """Infer context window size from model name or provider type"""
@@ -2385,7 +2485,7 @@ class RequestHandler:
         except Exception as e:
             if _should_record_failure(e):
                 handler.record_failure()
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _http_error_for_upstream(e, handler, provider_id, stored_credentials=not provider_config.api_key_required)
     
     async def handle_text_to_speech(self, request: Request, provider_id: str, request_data: Dict) -> StreamingResponse:
         """Handle text-to-speech requests"""
@@ -2420,7 +2520,7 @@ class RequestHandler:
         except Exception as e:
             if _should_record_failure(e):
                 handler.record_failure()
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _http_error_for_upstream(e, handler, provider_id, stored_credentials=not provider_config.api_key_required)
     
     async def handle_image_generation(self, request: Request, provider_id: str, request_data: Dict) -> Dict:
         """Handle image generation requests with URL rewriting"""
@@ -2465,7 +2565,7 @@ class RequestHandler:
         except Exception as e:
             if _should_record_failure(e):
                 handler.record_failure()
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _http_error_for_upstream(e, handler, provider_id, stored_credentials=not provider_config.api_key_required)
     
     async def handle_embeddings(self, request: Request, provider_id: str, request_data: Dict) -> Dict:
         """Handle embeddings requests"""
@@ -2500,7 +2600,7 @@ class RequestHandler:
         except Exception as e:
             if _should_record_failure(e):
                 handler.record_failure()
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _http_error_for_upstream(e, handler, provider_id, stored_credentials=not provider_config.api_key_required)
     
     def _rewrite_coderai_file_urls(self, body_str: str, provider_id: str, request: Request, *, via_broker: bool) -> str:
         """Rewrite /v1/files/ URLs in a JSON body string to go through our proxy endpoint.
@@ -4252,6 +4352,10 @@ class RotationHandler:
                 # (e.g. a rotation pointing codex at an unsupported model name would
                 # disable codex after 3 requests). Only transient errors (5xx, timeouts,
                 # network) count against provider health and are worth retrying.
+                if is_auth_error(e):
+                    # Upstream rejected the stored credentials: needs_reauth, so this
+                    # provider is skipped by every rotation until re-authenticated.
+                    handler.mark_needs_reauth(e)
                 if self._is_non_retryable_error(e):
                     logger.warning(f"Non-retryable error on {model_name} (provider: {provider_id}); skipping to next provider by weight (not counted as a provider failure, transparent to client)")
                     tried_models.append(current_model)
@@ -5381,7 +5485,9 @@ class RotationHandler:
                 #    bad request, unsupported model, auth) mean the provider is up and
                 #    simply rejected this request; disabling it would pull a healthy
                 #    provider out of rotation for the whole cooldown.
-                if _should_record_failure(e) and not self._is_non_retryable_error(e):
+                if is_auth_error(e):
+                    handler.mark_needs_reauth(e)
+                elif _should_record_failure(e) and not self._is_non_retryable_error(e):
                     handler.record_failure()
                 latency_ms = (time.time() - request_start_time) * 1000 if request_start_time else 0
                 self._record_dashboard_proxy_event(

@@ -1340,7 +1340,7 @@ async def user_providers_health(request: Request, username: str):
         try:
             api_key = provider_config.get('api_key') if isinstance(provider_config, dict) else getattr(provider_config, 'api_key', None)
             h = _get_ph(provider_id, api_key, user_id=user_id)
-            health[provider_id] = {"status": "unavailable" if h.is_rate_limited() else "ok"}
+            health[provider_id] = {"status": "needs_reauth" if h.needs_reauth() else ("unavailable" if h.is_rate_limited() else "ok")}
         except Exception as e:
             health[provider_id] = {"status": "error", "detail": str(e)}
     return health

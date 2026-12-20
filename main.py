@@ -150,6 +150,15 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     return JSONResponse(status_code=422, content={"detail": exc.errors(), "body": body_data})
 
 
+from aisbf.providers.base import ProviderCredentialsInvalid  # noqa: E402
+
+
+@app.exception_handler(ProviderCredentialsInvalid)
+async def provider_credentials_invalid_handler(request: Request, exc: ProviderCredentialsInvalid):
+    """424 with an OpenAI-style error body (not FastAPI's {"detail": ...})."""
+    return JSONResponse(status_code=424, content=exc.detail)
+
+
 @app.exception_handler(404)
 async def not_found_handler(request: Request, exc):
     accept = request.headers.get("accept", "")

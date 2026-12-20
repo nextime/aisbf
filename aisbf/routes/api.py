@@ -112,7 +112,15 @@ async def favicon():
 
 @router.get("/health")
 async def health():
-    return {"status": "ok"}
+    from aisbf.providers.base import needs_reauth_snapshot
+    needs_reauth = needs_reauth_snapshot()
+    if not needs_reauth:
+        return {"status": "ok"}
+    # Still HTTP 200: aisbf itself is up; these providers need an administrator.
+    return {
+        "status": "degraded",
+        "providers": {pid: {"status": "needs_reauth", **info} for pid, info in needs_reauth.items()},
+    }
 
 @router.get("/api/v1/models/{model_id:path}")
 async def v1_get_model(model_id: str, request: Request):
@@ -1476,7 +1484,10 @@ async def v1_providers_health():
         from aisbf.providers import get_provider_handler
         try:
             h = get_provider_handler(provider_id, getattr(provider_config, 'api_key', None))
-            health[provider_id] = {"status": "unavailable" if h.is_rate_limited() else "ok"}
+            if h.needs_reauth():
+                health[provider_id] = {"status": "needs_reauth"}
+            else:
+                health[provider_id] = {"status": "unavailable" if h.is_rate_limited() else "ok"}
         except Exception as e:
             health[provider_id] = {"status": "error", "detail": str(e)}
     return health
