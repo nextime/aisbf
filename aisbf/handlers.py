@@ -266,9 +266,8 @@ def _partition_last_resort(models):
     ``_last_resort`` tag set during the provider scan.
 
     Last-resort entries (any provider marked ``last_resort: true`` in the
-    rotation) are held aside and
-    engaged only when every normal provider is unavailable or has failed —
-    preserving each list's original order.
+    rotation) are held aside and engaged only when every normal provider is
+    unavailable or has failed — preserving each list's original order.
     """
     normal = [m for m in models if not m.get('_last_resort')]
     last_resort = [m for m in models if m.get('_last_resort')]
@@ -3489,9 +3488,9 @@ class RotationHandler:
             logger.info(f"--- Processing provider: {provider_id} ---")
 
             # A "last_resort" entry (any provider type) is held aside and engaged
-            # only when every normal
-            # provider in this rotation is unavailable or has failed. Its models
-            # are tagged here and partitioned out of the normal pool after the scan.
+            # only when every normal provider in this rotation is unavailable or
+            # has failed. Its models are tagged here and partitioned out of the
+            # normal pool after the scan.
             is_last_resort = bool(provider.get('last_resort'))
             if is_last_resort:
                 logger.info(f"  [LAST RESORT] {provider_id} will be used only if all normal providers are unavailable")
